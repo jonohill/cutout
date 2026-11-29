@@ -230,8 +230,13 @@ async def _probe_has_cover(path: Path) -> bool:
     return bool(out.decode().strip())
 
 
-def _build_filtergraph(segments: list[tuple[int, int | None]]) -> str:
+def _build_filtergraph(
+    segments: list[tuple[int, int | None]], *, limit_at_rate: int | None = None
+) -> str:
     """Build the ``filter_complex`` that splices ``segments`` together.
+
+    ``limit_at_rate`` resamples the result to that rate and then limits its
+    sample peak to full scale.
 
     Everything happens on *decoded* audio: the input is split, each segment is
     trimmed to its source-time range and rebased to start at zero, then the
@@ -247,10 +252,21 @@ def _build_filtergraph(segments: list[tuple[int, int | None]]) -> str:
             expr += f":end={end}"
         return expr + f",asetpts=PTS-STARTPTS[{label_out}]"
 
+    post = ""
+    if limit_at_rate is not None:
+        # The limiter must be the last thing to touch the samples: resampling
+        # after it overshoots full scale again. Without level=disabled it
+        # applies make-up gain, and without latency=1 it delays the audio.
+        post = (
+            f";[cut]aresample={limit_at_rate},"
+            "alimiter=limit=1:level=disabled:latency=1[aout]"
+        )
+    out = "cut" if post else "aout"
+
     n = len(segments)
     if n == 1:
         start, end = segments[0]
-        return trim("0:a", "aout", start, end)
+        return trim("0:a", out, start, end) + post
 
     split_labels = [f"s{i}" for i in range(n)]
     parts = ["[0:a]asplit=" + str(n) + "".join(f"[{s}]" for s in split_labels)]
@@ -258,8 +274,8 @@ def _build_filtergraph(segments: list[tuple[int, int | None]]) -> str:
     for i, (start, end) in enumerate(segments):
         parts.append(trim(split_labels[i], f"a{i}", start, end))
         seg_labels.append(f"[a{i}]")
-    parts.append("".join(seg_labels) + f"concat=n={n}:v=0:a=1[aout]")
-    return ";".join(parts)
+    parts.append("".join(seg_labels) + f"concat=n={n}:v=0:a=1[{out}]")
+    return ";".join(parts) + post
 
 
 def _escape_ffmetadata(value: str) -> str:
@@ -309,7 +325,8 @@ async def cut_audio(
 
     ``codec="xhe-aac"`` encodes xHE-AAC at 44.1 or 48 kHz in two passes. The
     first measures loudness so the output carries accurate loudness metadata
-    for client-side normalisation.
+    for client-side normalisation. The audio is limited to full scale first,
+    because the encoder rejects input with a sample peak above 0 dBFS.
 
     Raises ``NoKeptChaptersError`` (from ``plan_cuts``) if every chapter is a
     long-enough ad to cut.
@@ -350,7 +367,9 @@ async def cut_audio(
         "-ar",
         str(sample_rate),
     ]
-    filtergraph = _build_filtergraph(plan.segments)
+    filtergraph = _build_filtergraph(
+        plan.segments, limit_at_rate=sample_rate if two_pass else None
+    )
     pass1 = [
         "ffmpeg",
         "-nostdin",
