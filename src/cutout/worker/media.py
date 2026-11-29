@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 
@@ -27,7 +28,12 @@ from ..common import audio_path, work_path
 from ..common.storage import LocalStorage, Storage
 from ..config import Settings
 from .chapters import generate_chapters
-from .ffmpeg import compress_audio, cut_audio
+from .ffmpeg import (
+    compress_audio,
+    cut_audio,
+    max_compressible_seconds,
+    probe_duration,
+)
 from .fetch import post_transcription, stream_download
 
 logger = logging.getLogger(__name__)
@@ -38,6 +44,10 @@ Downloader = Callable[[str], AsyncIterator[bytes]]
 # Re-encode an oversized source (src, dst, target_bytes) to fit the endpoint's
 # upload cap; injectable so tests don't shell out to ffmpeg.
 Compressor = Callable[[Path, Path, int], Awaitable[None]]
+
+# Return an audio file's duration in seconds; injectable so tests don't shell
+# out to ffprobe.
+DurationProbe = Callable[[Path], Awaitable[float]]
 
 # Upload an audio file to the transcription endpoint, returning the parsed
 # transcript JSON; injectable so tests don't hit the network.
@@ -82,6 +92,7 @@ class MediaWorker:
         settings: Settings,
         download_stream: Downloader = stream_download,
         compress_audio: Compressor = compress_audio,
+        probe_duration: DurationProbe = probe_duration,
         transcribe_post: Transcriber = post_transcription,
         chapters_generate: ChapterMaker = generate_chapters,
         cut_audio: CutAudio = cut_audio,
@@ -91,6 +102,7 @@ class MediaWorker:
         self._settings = settings
         self._download_stream = download_stream
         self._compress_audio = compress_audio
+        self._probe_duration = probe_duration
         self._transcribe_post = transcribe_post
         self._generate_chapters = chapters_generate
         self._cut_audio = cut_audio
@@ -119,17 +131,38 @@ class MediaWorker:
         speech, so even a multi-hour episode fits). The endpoint's
         ``verbose_json`` reply — segment timings and all — is stored verbatim
         for the chapters stage to read.
+
+        An episode longer than the transcription cutoff isn't uploaded. Its
+        transcript is a ``skipped`` marker, which the chapters stage turns into
+        one chapter covering the whole episode.
         """
         settings = self._settings
         source = self._work.path(
             work_path(job["feed_id"], job["episode_id"], "source")
         )
+        key = work_path(job["feed_id"], job["episode_id"], "transcript.json")
+
+        limit = settings.transcribe_max_bytes
+        target = int(limit * _SIZE_HEADROOM)
+        if settings.transcribe_max_hours is not None:
+            max_seconds = settings.transcribe_max_hours * 3600
+        else:
+            max_seconds = max_compressible_seconds(target)
+        duration = await self._probe_duration(source)
+        if duration > max_seconds:
+            logger.info(
+                "transcribe: %.0fs over %.0fs cutoff; skipping transcription",
+                duration, max_seconds,
+            )
+            skipped = {"skipped": "too_long", "duration": duration, "segments": []}
+            await self._work.put_bytes(
+                key, json.dumps(skipped).encode(), content_type="application/json"
+            )
+            return
 
         upload = source
         size = source.stat().st_size
-        limit = settings.transcribe_max_bytes
         if size > limit:
-            target = int(limit * _SIZE_HEADROOM)
             upload = self._work.path(
                 work_path(job["feed_id"], job["episode_id"], "audio.webm")
             )
@@ -147,7 +180,6 @@ class MediaWorker:
             api_key=settings.transcribe_api_key,
         )
 
-        key = work_path(job["feed_id"], job["episode_id"], "transcript.json")
         await self._work.put_bytes(
             key,
             json.dumps(transcript).encode(),
@@ -167,17 +199,30 @@ class MediaWorker:
         raw = await self._work.get_bytes(transcript_key)
         if raw is None:
             raise FileNotFoundError(f"transcribe output missing: {transcript_key}")
-        segments = json.loads(raw).get("segments") or []
+        transcript = json.loads(raw)
 
-        logger.info("chapters: generating from %d segment(s)", len(segments))
-        chapters = await self._generate_chapters(
-            segments,
-            url=settings.chapters_url,
-            model=settings.chapters_models,
-            api_key=settings.chapters_api_key,
-            language=settings.chapters_language,
-            context=job.get("context"),
-        )
+        if transcript.get("skipped"):
+            title = (job.get("context") or {}).get("title") or "Episode"
+            chapters = [
+                {
+                    "start": 0,
+                    "end": math.ceil(transcript["duration"]),
+                    "title": title,
+                    "is_ad": False,
+                }
+            ]
+            logger.info("chapters: transcription skipped; one whole-episode chapter")
+        else:
+            segments = transcript.get("segments") or []
+            logger.info("chapters: generating from %d segment(s)", len(segments))
+            chapters = await self._generate_chapters(
+                segments,
+                url=settings.chapters_url,
+                model=settings.chapters_models,
+                api_key=settings.chapters_api_key,
+                language=settings.chapters_language,
+                context=job.get("context"),
+            )
 
         key = work_path(job["feed_id"], job["episode_id"], "chapters.json")
         await self._work.put_bytes(

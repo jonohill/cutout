@@ -91,6 +91,11 @@ async def probe_duration(path: Path) -> float:
         raise FfmpegError(f"ffprobe gave no duration for {path}: {text!r}") from exc
 
 
+def max_compressible_seconds(target_bytes: int) -> float:
+    """Longest audio ``compress_audio`` can fit into ``target_bytes``."""
+    return target_bytes * 8 / (_MIN_BITRATE + _WEBM_OVERHEAD_BPS)
+
+
 async def compress_audio(src: Path, dst: Path, target_bytes: int) -> None:
     """Re-encode ``src`` to mono-Opus webm at ``dst``, aiming to fit ``target_bytes``.
 

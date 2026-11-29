@@ -32,6 +32,7 @@ def _worker(work, download_stream=None, *, settings=None, **handlers):
     # handlers (download/compress/transcribe) are injectable so tests don't hit
     # the network or shell out to ffmpeg.
     kwargs = {k: v for k, v in handlers.items() if v is not None}
+    kwargs.setdefault("probe_duration", _probe(3600.0))
     if download_stream is not None:
         kwargs["download_stream"] = download_stream
     return MediaWorker(
@@ -40,6 +41,13 @@ def _worker(work, download_stream=None, *, settings=None, **handlers):
         settings=settings or _settings(),
         **kwargs,
     )
+
+
+def _probe(seconds):
+    async def probe(path):
+        return seconds
+
+    return probe
 
 
 def _write_source(tmp_path, data):
@@ -151,6 +159,7 @@ def test_transcribe_compresses_oversized_source_then_uploads_the_webm(tmp_path):
     worker = _worker(
         work,
         settings=_settings(transcribe_max_mb=1),
+        probe_duration=_probe(600.0),
         transcribe_post=transcribe_post,
         compress_audio=compress,
     )
@@ -164,6 +173,69 @@ def test_transcribe_compresses_oversized_source_then_uploads_the_webm(tmp_path):
     assert compressed["target"] < limit
     assert posted["path"] == tmp_path / WEBM_KEY
     assert json.loads((tmp_path / TRANSCRIPT_KEY).read_bytes()) == TRANSCRIPT
+
+
+async def _must_not_transcribe(path, **kwargs):
+    raise AssertionError("must not transcribe an episode over the cutoff")
+
+
+async def _must_not_compress(src, dst, target):
+    raise AssertionError("must not compress an episode over the cutoff")
+
+
+def test_transcribe_skips_episode_longer_than_configured_cutoff(tmp_path):
+    work = LocalStorage(tmp_path)
+    _write_source(tmp_path, b"small audio")
+
+    worker = _worker(
+        work,
+        settings=_settings(transcribe_max_hours=2),
+        probe_duration=_probe(2 * 3600 + 1),
+        transcribe_post=_must_not_transcribe,
+        compress_audio=_must_not_compress,
+    )
+
+    asyncio.run(worker.transcribe(JOB))
+
+    assert json.loads((tmp_path / TRANSCRIPT_KEY).read_bytes()) == {
+        "skipped": "too_long",
+        "duration": 2 * 3600 + 1,
+        "segments": [],
+    }
+
+
+def test_transcribe_default_cutoff_is_longest_compressible_episode(tmp_path):
+    work = LocalStorage(tmp_path)
+    _write_source(tmp_path, b"\0" * (1000 * 1000 + 1))
+    # 1 MB cap at 95% headroom, 9 kbps floor (6 audio + 3 webm) -> ~844s.
+    worker = _worker(
+        work,
+        settings=_settings(transcribe_max_mb=1),
+        probe_duration=_probe(845.0),
+        transcribe_post=_must_not_transcribe,
+        compress_audio=_must_not_compress,
+    )
+
+    asyncio.run(worker.transcribe(JOB))
+
+    assert json.loads((tmp_path / TRANSCRIPT_KEY).read_bytes())["skipped"]
+
+
+def test_chapters_marks_skipped_transcript_as_one_whole_episode_chapter(tmp_path):
+    work = LocalStorage(tmp_path)
+    _write_transcript(
+        tmp_path, {"skipped": "too_long", "duration": 28800.4, "segments": []}
+    )
+
+    async def generate(*args, **kwargs):
+        raise AssertionError("must not call the chapter model for a skipped episode")
+
+    job = {**JOB, "context": {"title": "Fireplace"}}
+    asyncio.run(_worker(work, chapters_generate=generate).chapters(job))
+
+    assert json.loads((tmp_path / CHAPTERS_KEY).read_bytes()) == [
+        {"start": 0, "end": 28801, "title": "Fireplace", "is_ad": False}
+    ]
 
 
 def test_chapters_feeds_transcript_segments_to_the_model_and_stores_the_result(tmp_path):

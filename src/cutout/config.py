@@ -100,6 +100,10 @@ class Settings(BaseSettings):
     transcribe_api_key: str | None = None
     transcribe_model: str = "whisper-1"
     transcribe_max_mb: int = Field(default=25, ge=1)
+    # Episodes longer than this skip transcription and chapters and are
+    # published whole. Unset means the longest episode that still compresses
+    # under transcribe_max_mb (about 5.9 hours at 25 MB).
+    transcribe_max_hours: float | None = Field(default=None, gt=0)
 
     # Chapter generation, via an OpenAI-compatible Chat Completions endpoint
     chapters_url: str = (

@@ -146,3 +146,11 @@ def test_plan_keeps_short_ad_as_its_own_segment_without_extending_it():
 def test_plan_raises_when_every_chapter_is_a_long_ad():
     with pytest.raises(NoKeptChaptersError):
         plan_cuts([ad(0, 100), ad(100, 200)], 200.0)
+
+
+def test_single_non_ad_chapter_keeps_the_whole_source():
+    plan = plan_cuts(
+        [{"start": 0, "end": 28801, "title": "Fireplace", "is_ad": False}], 28800.4
+    )
+
+    assert plan.segments == [(0, None)]
