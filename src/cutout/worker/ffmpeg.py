@@ -420,6 +420,11 @@ async def cut_audio(
     ]
     if two_pass:
         args += ["-pass", "2", "-passlogfile", str(passlog)]
+    # The chapter track uses the movie timescale, which otherwise becomes the
+    # LCM of the track timescales. A copied cover at 1/90000 with 44.1 kHz audio
+    # gives 4410000, where any chapter over 487 s overflows movenc's 32-bit
+    # sample duration and the following chapters collapse to zero length.
+    args += ["-movie_timescale", str(sample_rate)]
     args += ["-movflags", "+faststart", str(tmp)]
     try:
         meta.write_text(_ffmetadata(plan.chapters), encoding="utf-8")
